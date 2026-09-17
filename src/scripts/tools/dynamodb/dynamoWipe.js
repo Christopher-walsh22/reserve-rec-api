@@ -14,7 +14,7 @@ const AWS = require('aws-sdk');
 const readline = require('readline');
 const { updateConsoleProgress, finishConsoleUpdates, errorConsoleUpdates } = require('./progressIndicator');
 
-const TABLE_NAME = process.env.TABLE_NAME || 'ReserveRecApi-Local-ReferenceDataStack-ReferenceDataTable';
+const TABLE_NAME = process.env.TABLE_NAME || 'ReserveRecApi-Local-ReferenceDataTable1';
 const MAX_BATCH_SIZE = 25;
 
 // Exact pk values to delete (query)

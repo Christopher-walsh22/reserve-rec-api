@@ -71,8 +71,8 @@ const SEED_CONFIG = [
                 {
                   id: 1,
                   displayName: "Day-use vehicle pass - AM",
-                  startDate: "2026-09-24",
-                  endDate: "2026-10-12",
+                  startDate: "2026-09-17",
+                  endDate: "2026-12-31",
                   capacity: 49,
                   weekdays: ['Friday', 'Saturday', 'Sunday', 'Monday'],
                   timezone: "America/Vancouver",
@@ -83,8 +83,8 @@ const SEED_CONFIG = [
                 {
                   id: 2,
                   displayName: "Day-use vehicle pass - PM",
-                  startDate: "2026-09-24",
-                  endDate: "2026-10-12",
+                  startDate: "2026-09-17",
+                  endDate: "2026-12-31",
                   capacity: 39,
                   weekdays: ['Friday', 'Saturday', 'Sunday', 'Monday'],
                   timezone: "America/Vancouver",
@@ -118,8 +118,8 @@ const SEED_CONFIG = [
                 {
                   id: 1,
                   displayName: "Day-use vehicle pass - DAY",
-                  startDate: "2026-09-24",
-                  endDate: "2026-10-12",
+                  startDate: "2026-09-17",
+                  endDate: "2026-12-31",
                   capacity: 55,
                   weekdays: ['Friday', 'Saturday', 'Sunday', 'Monday'],
                   timezone: "America/Vancouver",
@@ -153,8 +153,8 @@ const SEED_CONFIG = [
                 {
                   id: 1,
                   displayName: "Day-use vehicle pass - DAY",
-                  startDate: "2026-09-24",
-                  endDate: "2026-10-12",
+                  startDate: "2026-09-17",
+                  endDate: "2026-12-31",
                   capacity: 230,
                   weekdays: ['Friday', 'Saturday', 'Sunday', 'Monday'],
                   timezone: "America/Vancouver",
@@ -517,7 +517,7 @@ const SEED_CONFIG = [
                 {
                   id: 1,
                   displayName: "Day-use trail pass - DAY",
-                  startDate: "2026-10-01",
+                  startDate: "2026-09-17",
                   endDate: "2026-10-25",
                   capacity: 570,
                   weekdays: ['Friday', 'Saturday', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday'],
@@ -539,7 +539,7 @@ const SEED_CONFIG = [
 // AWS / DynamoDB setup
 // ─────────────────────────────────────────────────────────────────────────────
 
-const TABLE_NAME = process.env.TABLE_NAME || 'ReserveRecApi-Local-ReferenceDataStack-ReferenceDataTable';
+const TABLE_NAME = 'ReserveRecApi-Local-ReferenceDataTable1';
 const MAX_BATCH_SIZE = 25;
 
 const options = {
@@ -1556,14 +1556,18 @@ function buildProductDateItems(collectionId, facilities) {
   for (const facility of facilities) {
     for (const activity of facility.activities) {
       for (const product of activity.products) {
-        const dates = buildDateRange(
-          product.startDate,
-          product.endDate,
-          product?.weekdays,
-          product?.holidays,
-        );
+        const dates = buildDateRange(product.startDate, product.endDate);
         for (const date of dates) {
           const { activitySubType, passType } = resolveSubActivityPassType(activity, product);
+          const partyPolicy = {
+            VEHICLE: POLICY_PARTY__VEHICLE,
+            TRAIL: POLICY_PARTY__TRAIL,
+          }[activitySubType];
+          const reservationPolicy = {
+            ALL_DAY: RESERVATION_POLICY_DATE_RULES__ALL_DAY,
+            AM: RESERVATION_POLICY_DATE_RULES__AM,
+            PM: RESERVATION_POLICY_DATE_RULES__PM,
+          }[passType];
 
           items.push({
             pk: `productDate::${collectionId}::${activity.type}::${activity.id}::${product.id}`,
@@ -1584,8 +1588,8 @@ function buildProductDateItems(collectionId, facilities) {
             ],
             changePolicy:      POLICY_CHANGE,
             feePolicy:         POLICY_FEE,
-            partyPolicy:       `POLICY_PARTY__${activitySubType}`,
-            reservationPolicy: `RESERVATION_POLICY_DATE_RULES__${passType}`,
+            partyPolicy,
+            reservationPolicy: reservationPolicy || reservationPolicy.productDateRules,
             reservationContext: computeReservationContext(date, product.timezone, passType, activitySubType),
             availabilityEstimationPattern: null,
             version: 1,
