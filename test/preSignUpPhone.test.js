@@ -9,15 +9,17 @@ jest.mock('/opt/emailBlocklist', () => ({
   refusalReason: jest.fn().mockReturnValue(null),
   // The mailbox claim is covered in preSignUpEmailClaim.test.js.
   canonicalizeEmail: () => null,
+  emailDomain: (email) => String(email).split('@')[1] || null,
 }));
 jest.mock('/opt/dynamodb', () => ({ runQuery: jest.fn() }));
 
 const { handler } = require('../lib/handlers/cognitoTriggers/preSignUp');
+const { FORM_ATTRIBUTES } = require('./helpers/preSignUpForm');
 
 const signUp = (attributes) => ({
   userPoolId: 'pool',
   triggerSource: 'PreSignUp_SignUp',
-  request: { userAttributes: { email: 'someone@example.com', ...attributes } },
+  request: { userAttributes: { email: 'someone@example.com', ...FORM_ATTRIBUTES, ...attributes } },
 });
 
 describe('PreSignUp phone check', () => {
@@ -35,9 +37,31 @@ describe('PreSignUp phone check', () => {
 
   it('counts the refusal without logging the number', async () => {
     await expect(handler(signUp({ 'custom:mobilePhone': '586588' }))).rejects.toThrow();
-    expect(mockLoggerInfo).toHaveBeenCalledWith('event=signup_phone_refused', { attribute: 'custom:mobilePhone' });
+    expect(mockLoggerInfo).toHaveBeenCalledWith('event=signup_phone_refused', {
+      attribute: 'custom:mobilePhone', digits: 6, hasPlus: false, last2: '88',
+    });
     const logged = JSON.stringify(mockLoggerInfo.mock.calls);
     expect(logged).not.toContain('586588');
+  });
+
+  it('records the shape that distinguishes a stripped + from a bad number', async () => {
+    await expect(handler(signUp({ 'custom:mobilePhone': '44791112345' }))).rejects.toThrow();
+    const [, fields] = mockLoggerInfo.mock.calls.find(([m]) => m === 'event=signup_phone_refused');
+    expect(fields).toMatchObject({ digits: 11, hasPlus: false });
+    expect(JSON.stringify(fields)).not.toContain('44791112345');
+  });
+
+  it('emits the refusal event, not just the phone one', async () => {
+    // The shape log alone left these out of event=signup_refused.
+    await expect(handler(signUp({ 'custom:mobilePhone': '586588' }))).rejects.toThrow();
+    const [, fields] = mockLoggerInfo.mock.calls.find(([m]) => m === 'event=signup_refused');
+    expect(fields).toMatchObject({ reason: 'phone', triggerSource: 'PreSignUp_SignUp' });
+  });
+
+  it('throws a flagged refusal, not a fault', async () => {
+    // A plain Error reads as a trigger fault, not a refusal.
+    await expect(handler(signUp({ 'custom:mobilePhone': '586588' })))
+      .rejects.toMatchObject({ signupRefused: true, message: expect.stringMatching(/area code/) });
   });
 
   it('allows a NANP number and an international one', async () => {
@@ -46,9 +70,21 @@ describe('PreSignUp phone check', () => {
     }
   });
 
-  it('allows a signup with no phone attributes at all', async () => {
+  it('allows an international number typed without its +', async () => {
+    await expect(handler(signUp({ 'custom:mobilePhone': '821012345678' }))).resolves.toBeTruthy();
+  });
+
+  it('allows a signup with no home number', async () => {
+    await expect(handler(signUp({ 'custom:secondaryNumber': '' }))).resolves.toBeTruthy();
+  });
+
+  it('allows a BCSC sign-up with no phone attributes at all', async () => {
     // BCSC accounts arrive without one and add it in account settings.
-    await expect(handler(signUp({}))).resolves.toBeTruthy();
-    await expect(handler(signUp({ 'custom:mobilePhone': '' }))).resolves.toBeTruthy();
+    await expect(handler({
+      ...signUp({}),
+      triggerSource: 'PreSignUp_ExternalProvider',
+      userName: 'bcsc_a1b2c3d4',
+      request: { userAttributes: { email: 'someone@example.com' } },
+    })).resolves.toBeTruthy();
   });
 });

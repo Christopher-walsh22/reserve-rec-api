@@ -1,6 +1,6 @@
 const { BatchGetItemCommand, DynamoDBClient, PutItemCommand, QueryCommand, GetItemCommand, DeleteItemCommand, UpdateItemCommand, BatchWriteItemCommand, TransactWriteItemsCommand, ScanCommand } = require('@aws-sdk/client-dynamodb');
 const { marshall, unmarshall } = require('@aws-sdk/util-dynamodb');
-const { logger } = require('/opt/base');
+const { Exception, logger } = require('/opt/base');
 
 
 const REFERENCE_DATA_TABLE_NAME = process.env.REFERENCE_DATA_TABLE_NAME || 'reference-data';
@@ -385,8 +385,9 @@ function excludeDeletedItems(queryObj) {
  */
 function excludeHiddenItems(queryObj) {
   const visibleClause = "(attribute_not_exists(#isVisible) OR #isVisible = :visible)";
+  // excludeDeletedItems runs first; re-wrapping gives "((...))", which DynamoDB rejects.
   queryObj.FilterExpression = queryObj.FilterExpression
-    ? `(${queryObj.FilterExpression}) AND ${visibleClause}`
+    ? `${queryObj.FilterExpression} AND ${visibleClause}`
     : visibleClause;
   queryObj.ExpressionAttributeNames = {
     ...queryObj.ExpressionAttributeNames,
@@ -399,7 +400,29 @@ function excludeHiddenItems(queryObj) {
   return queryObj;
 }
 
+// Callers often forward query-string values, which DynamoDB rejects as strings.
+function parsePageParams(limit, lastEvaluatedKey) {
+  if (limit != null) {
+    limit = Number(limit);
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new Exception("limit must be a positive integer", { code: 400 });
+    }
+  }
+  if (typeof lastEvaluatedKey === "string") {
+    try {
+      lastEvaluatedKey = JSON.parse(lastEvaluatedKey);
+    } catch {
+      throw new Exception("lastEvaluatedKey must be valid JSON", { code: 400 });
+    }
+  }
+  if (lastEvaluatedKey != null && (typeof lastEvaluatedKey !== "object" || Array.isArray(lastEvaluatedKey))) {
+    throw new Exception("lastEvaluatedKey must be a JSON object", { code: 400 });
+  }
+  return { limit, lastEvaluatedKey };
+}
+
 async function runQuery(query, limit = null, lastEvaluatedKey = null, paginated = true) {
+  ({ limit, lastEvaluatedKey } = parsePageParams(limit, lastEvaluatedKey));
   let data = [];
   let pageData = {};
   let page = 0;
@@ -447,6 +470,7 @@ async function runQuery(query, limit = null, lastEvaluatedKey = null, paginated 
 }
 
 async function runScan(query, limit = null, lastEvaluatedKey = null, paginated = true) {
+  ({ limit, lastEvaluatedKey } = parsePageParams(limit, lastEvaluatedKey));
   let data = [];
   let pageData = [];
   let page = 0;
@@ -643,6 +667,35 @@ function chunkArray(array, chunkSize) {
  * @param {string} [action='Put'] - The default action to perform if not specified for each item ('Put', 'Update', 'Delete', 'ConditionExpression').
  * @returns {Promise<boolean>} - A Promise that resolves to true if the batch transact operation succeeds.
  */
+const TRANSACTION_CONFLICT_ATTEMPTS = 3;
+const TRANSACTION_CONFLICT_BASE_DELAY_MS = 25;
+
+// True when DynamoDB cancelled a transaction only because another write hit
+// the same item at the same time; any failed condition makes it permanent.
+function isTransactionConflict(error) {
+  const reasons = error?.CancellationReasons || error?.cancellationReasons;
+  return error?.name === 'TransactionCanceledException'
+    && Array.isArray(reasons)
+    && reasons.some(reason => reason?.Code === 'TransactionConflict')
+    && !reasons.some(reason => reason?.Code === 'ConditionalCheckFailed');
+}
+
+// A cancelled transaction writes nothing, so it is safe to send again.
+async function sendTransaction(TransactItems) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await getDynamoDBClient().send(new TransactWriteItemsCommand({ TransactItems }));
+    } catch (error) {
+      if (attempt >= TRANSACTION_CONFLICT_ATTEMPTS || !isTransactionConflict(error)) {
+        throw error;
+      }
+      const delay = Math.random() * TRANSACTION_CONFLICT_BASE_DELAY_MS * 2 ** attempt;
+      logger.warn(`Transaction conflict on attempt ${attempt}, retrying in ${Math.round(delay)} ms`);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+}
+
 async function batchTransactData(data, action = 'Put') {
 
   const dataChunks = chunkArray(data, TRANSACTION_MAX_SIZE);
@@ -671,9 +724,7 @@ async function batchTransactData(data, action = 'Put') {
 
       logger.debug(JSON.stringify(TransactItems));
 
-      const data = await getDynamoDBClient().send(
-        new TransactWriteItemsCommand({ TransactItems: TransactItems })
-      );
+      const data = await sendTransaction(TransactItems);
       if (data.$metadata.httpStatusCode !== 200) {
         throw new Error(`BatchTransactItems failed with status code: ${data.$metadata.httpStatusCode}`);
       }
@@ -716,6 +767,7 @@ module.exports = {
   incrementCounter,
   getOneByGlobalId,
   getByGSI,
+  isTransactionConflict,
   parallelizedBatchGetData,
   putItem,
   updateItem,
