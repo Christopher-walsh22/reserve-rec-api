@@ -33,7 +33,7 @@ const { DateTime } = require("luxon");
 const { BOOKING_PUT_CONFIG, BOOKINGDATES_PUT_CONFIG, BOOKING_UPDATE_CONFIG, BOOKINGHOLD_PUT_CONFIG } = require("./configs");
 const { unmarshall } = require("@aws-sdk/util-dynamodb");
 const { getUserInfoByUserName, getUserInfoBySub } = require("../users/methods");
-const { HOLD_HISTORY_MS, HOLD_RELEASED_BY_SYSTEM, activeHoldLimits, evaluateHoldLimits, holdLimitRefusal } = require("./hold-limits");
+const { HOLD_RELEASED_BY_SYSTEM, activeHoldLimits, evaluateHoldLimits, holdHistoryMs, holdLimitRefusal } = require("./hold-limits");
 
 const DEFAULT_SESSION_LENGTH = 15; // in minutes
 const DUP_PASS_TYPES = {
@@ -53,11 +53,12 @@ const DUP_PASS_TYPES = {
  * from the request body. Identity (name + contact) lives in Cognito.
  *
  * @param {string} sub - Cognito sub of the authenticated user
- * @returns {Promise<{firstName:string,lastName:string,email:string,mobilePhone:string}|null>}
+ * @param {string} [username] - Cognito username from the same token, saves a lookup by sub
+ * @returns {Promise<{firstName:string,lastName:string,email:string,mobilePhone:string,emailVerified:boolean}|null>}
  */
-async function resolveAuthenticatedOccupantIdentity(sub) {
+async function resolveAuthenticatedOccupantIdentity(sub, username) {
   if (!sub) return null;  try {
-    const userInfo = await getUserInfoBySub(sub, 'public');
+    const userInfo = await getUserInfoBySub(sub, 'public', username);
     const attrs = userInfo?.Attributes || [];
     const get = (n) => attrs.find(a => a.Name === n)?.Value || '';
     return {
@@ -318,17 +319,18 @@ async function getBookingsByUserId(userId, props) {
 
 /**
  * A user's bookings for a product on a startDate: every active one, plus any
- * other created in the last 24 hours or whose session has not yet expired.
+ * other created or cancelled within `historyMs`, or whose session has not yet
+ * expired.
  * Feeds the one-pass-per-user-per-product-per-day rule (issue #458) and the
  * hold limits.
  */
-async function findUserBookingsForProductOnDate(userId, productBookingPk, startDate, now = Date.now()) {
+async function findUserBookingsForProductOnDate(userId, productBookingPk, startDate, now = Date.now(), historyMs = holdHistoryMs(null)) {
   if (!userId || !productBookingPk || !startDate) return [];
   const params = {
     TableName: TRANSACTIONAL_DATA_TABLE_NAME,
     IndexName: USERID_INDEX_NAME,
     KeyConditionExpression: '#userId = :userId AND begins_with(sk, :startDatePrefix)',
-    FilterExpression: 'pk = :pk AND (#status IN (:inProgress, :confirmed) OR sessionInitTime > :since OR sessionExpiry > :now)',
+    FilterExpression: 'pk = :pk AND (#status IN (:inProgress, :confirmed) OR sessionInitTime > :since OR cancellationTime > :since OR sessionExpiry > :now)',
     ExpressionAttributeNames: {
       '#userId': USERID_PROPERTY_NAME,
       '#status': 'status',
@@ -339,7 +341,7 @@ async function findUserBookingsForProductOnDate(userId, productBookingPk, startD
       ':pk': marshall(productBookingPk),
       ':inProgress': marshall(BOOKING_STATUS_ENUMS[0]),
       ':confirmed': marshall(BOOKING_STATUS_ENUMS[1]),
-      ':since': marshall(now - HOLD_HISTORY_MS),
+      ':since': marshall(now - historyMs),
       ':now': marshall(now),
     },
   };
@@ -854,7 +856,8 @@ async function createBooking(props) {
     // === Block duplicate booking for the same user/product/startDate (issue #458) ===
     // One pass per user per product per day. Cancelled and expired bookings don't count.
     const productBookingPk = `booking::${collectionId}::${activityType}::${activityId}::${productId}`;
-    const userBookings = await findUserBookingsForProductOnDate(props.userId, productBookingPk, props.startDate, props.queryTime);
+    const limits = activeHoldLimits();
+    const userBookings = await findUserBookingsForProductOnDate(props.userId, productBookingPk, props.startDate, props.queryTime, holdHistoryMs(limits));
     const duplicate = userBookings.find((booking) => [BOOKING_STATUS_ENUMS[0], BOOKING_STATUS_ENUMS[1]].includes(booking.status));
     if (duplicate) {
       throw refused(
@@ -877,7 +880,6 @@ async function createBooking(props) {
     //   )
     // }
 
-    const limits = activeHoldLimits();
     const limitCheck = limits ? evaluateHoldLimits(userBookings, limits, props.queryTime) : null;
 
     // === Get the Product ===
@@ -1043,6 +1045,7 @@ async function initBookingRequestItems(product, productDates, assetRef, props) {
       endDate,
       queryTime,
       userId,
+      cognitoUsername,
     } = props;
 
     // === Generate Secure IDs ===
@@ -1062,7 +1065,7 @@ async function initBookingRequestItems(product, productDates, assetRef, props) {
     // Cognito profile keyed by `userId` (the authenticated sub), not from the
     // request body — clients must not be able to put another user's identity
     // on a booking (Ref #480). Address fields stay from props.
-    const ownerIdentity = await resolveAuthenticatedOccupantIdentity(userId);
+    const ownerIdentity = await resolveAuthenticatedOccupantIdentity(userId, cognitoUsername);
     requireVerifiedEmail(ownerIdentity);
 
     // The pass sub-type (e.g. 'trailUse') lives on the activity - products
@@ -1433,7 +1436,7 @@ function formatBookingResponsePublic(bookingResponse) {
   }
 }
 
-async function completeBooking(bookingId, sessionId, props, { sub } = {}) {
+async function completeBooking(bookingId, sessionId, props, { sub, username } = {}) {
   try {
 
     // === get queryTime ===
@@ -1482,8 +1485,9 @@ async function completeBooking(bookingId, sessionId, props, { sub } = {}) {
     // Server-side webhook completions (e.g. Worldline) pass no sub — in that
     // case leave namedOccupant + booking-context alone (createBooking already
     // wrote them when the booking was first created). Ref #480.
+    let ownerIdentity = null;
     if (sub) {
-      const ownerIdentity = await resolveAuthenticatedOccupantIdentity(sub);
+      ownerIdentity = await resolveAuthenticatedOccupantIdentity(sub, username);
       // A refusal here is final — this account will not be allowed to complete
       // this booking on a retry — so the hold is released rather than left to
       // occupy inventory until it expires. Validation failures (a missing
@@ -1588,11 +1592,13 @@ async function completeBooking(bookingId, sessionId, props, { sub } = {}) {
     // dispatch in that order. We intentionally do NOT send the email/SMS here:
     // the SQS enqueue must happen *after* batchTransactData succeeds, otherwise
     // a failed DynamoDB write would leave the user with a confirmation for a
-    // booking that was never saved.
+    // booking that was never saved. ownerIdentity goes to the email so it does
+    // not look the account up a second time.
     return {
       updateRequests: bookingUpdateRequest,
       emailParams,
       smsParams,
+      ownerIdentity,
     };
 
 
@@ -2732,9 +2738,10 @@ async function flagCancelledBooking(booking, queryTime, reason, userId, { requir
  *
  * @param {object} emailParams - Structured email params from generateEmailParams
  * @param {string} sub - Cognito sub of the booking owner (from request claims)
+ * @param {object} [identity] - the owner's identity already resolved by completeBooking
  * @returns {Promise<Object|null>} SQS response, or null if the email was skipped
  */
-async function sendBookingConfirmationEmail(emailParams, sub) {
+async function sendBookingConfirmationEmail(emailParams, sub, identity = null) {
   const bookingId = emailParams?.booking?.bookingId;
   try {
     if (!emailParams?.booking) {
@@ -2747,10 +2754,9 @@ async function sendBookingConfirmationEmail(emailParams, sub) {
       return null;
     }
 
-    const userInfo = await getUserInfoBySub(sub, 'public');
-    const attrs = userInfo?.Attributes || [];
-    const accountEmail = attrs.find(attr => attr.Name === 'email')?.Value;
-    const emailVerified = attrs.find(attr => attr.Name === 'email_verified')?.Value === 'true';
+    const recipient = identity || await resolveAuthenticatedOccupantIdentity(sub);
+    const accountEmail = recipient?.email;
+    const emailVerified = recipient?.emailVerified === true;
 
     if (!accountEmail) {
       logger.warn('Cannot send confirmation email - no email address on Cognito user', {
@@ -2796,8 +2802,12 @@ async function sendBookingConfirmationEmail(emailParams, sub) {
     return result;
 
   } catch (error) {
-    logger.error('Failed to queue booking confirmation email', {
+    // The booking is already written, so this email is lost unless resent:
+    // counted on its own so the unsent ones can be found.
+    logger.error('event=confirmation_email_unsent', {
       bookingId,
+      sub,
+      transient: error?.code === 503,
       error: error.message,
       // The schema-validation Exception attaches a `data.errors` array;
       // log it so the per-field reason isn't swallowed by the generic
@@ -3006,6 +3016,13 @@ async function getGeoZoneForBooking(bookings) {
   }
 }
 
+function cartRemovalRefusal(status) {
+  const message = status === "confirmed"
+    ? "This booking is already confirmed. Manage it from My bookings."
+    : `Booking has status "${status}" and cannot be removed from the cart`;
+  return refused("state", message, 409, { status });
+}
+
 
 module.exports = {
   allBookingsSortAndPaginate,
@@ -3013,6 +3030,7 @@ module.exports = {
   calculateBookingFees,
   calculateDateRange,
   cancelBooking,
+  cartRemovalRefusal,
   completeBooking,
   createBooking,
   fetchAllActivities,

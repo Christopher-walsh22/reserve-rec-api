@@ -401,7 +401,7 @@ describe('isAMPass helper', () => {
 
     const html = template({
       booking: {
-        productId: '1',
+        productName: 'Cheakamus Day-use Pass - AM',
         departureDate: '2026-01-01T20:00:00z'
       },
     });
@@ -410,14 +410,17 @@ describe('isAMPass helper', () => {
     expect(html).toContain('12 pm');
   });
 
-  it('should not render departure times if PM or Day Pass (booking.productId !-- 1)', () => {
+  it.each([
+    {productName: 'Cheakamus Day-use Pass - PM'},
+    {productName: 'Joffre Lakes Day-use Pass - All day'}
+  ])('should not render departure times if PM or Day Pass', ({productName}) => {
     const template = Handlebars.compile(`
       {{#isAMPass booking}}<span class="detail-value-time">{{ formatTime booking.departureDate}}</span>{{/isAMPass}}
     `);
 
     const html = template({
       booking: {
-        productId: '2',
+        productName: productName,
         departureDate: '2026-01-01T01:00:00z'
       },
     });
