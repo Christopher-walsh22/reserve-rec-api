@@ -20,6 +20,8 @@ const sdkError = (name) => Object.assign(new Error(`${name} raised`), { name });
 beforeEach(() => {
   mockSend.mockReset();
   logger.error.mockClear();
+  logger.info.mockClear();
+  delete process.env.SMS_SKIP_COUNTRIES;
 });
 
 describe('smsReminderProcessor error handling', () => {
@@ -52,5 +54,87 @@ describe('smsReminderProcessor error handling', () => {
     mockSend.mockRejectedValueOnce(sdkError('ConflictException')).mockResolvedValueOnce({ MessageId: 'm2' });
     await handler({ Records: [record({ bookingId: 'b1' }), record({ bookingId: 'b2' })] });
     expect(mockSend).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('smsReminderProcessor destination countries', () => {
+  beforeEach(() => {
+    process.env.SMS_SKIP_COUNTRIES = 'US, GB,cn';
+    mockSend.mockResolvedValue({ MessageId: 'm1' });
+  });
+
+  test.each([
+    ['US', '+12125550123'],
+    ['GB', '+447400123456'],
+    ['CN', '+8613812345678'],
+  ])('skips a %s number without calling AWS', async (country, mobilePhone) => {
+    await expect(handler({ Records: [record({ mobilePhone })] })).resolves.toMatchObject({ statusCode: 200 });
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      'SMS reminder skipped: no sender for destination country',
+      { bookingId: 'b1', country },
+    );
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  test('still sends to a Canadian number', async () => {
+    await handler({ Records: [record()] });
+    expect(mockSend).toHaveBeenCalledTimes(1);
+  });
+
+  test('sends to every country when no skip list is set', async () => {
+    delete process.env.SMS_SKIP_COUNTRIES;
+    await handler({ Records: [record({ mobilePhone: '+12125550123' })] });
+    expect(mockSend).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('smsReminderProcessor send rate', () => {
+  const settled = (promise) => {
+    let done = false;
+    promise.then(() => { done = true; });
+    return () => done;
+  };
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    process.env.SMS_MIN_SEND_INTERVAL_MS = '2000';
+    mockSend.mockResolvedValue({ MessageId: 'm1' });
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    delete process.env.SMS_MIN_SEND_INTERVAL_MS;
+  });
+
+  test('holds a one-part message for the send interval', async () => {
+    const isDone = settled(handler({ Records: [record()] }));
+    await jest.advanceTimersByTimeAsync(1999);
+    expect(isDone()).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(isDone()).toBe(true);
+  });
+
+  test('holds a two-part message for twice the interval', async () => {
+    const isDone = settled(handler({ Records: [record({ messageBody: 'x'.repeat(200) })] }));
+    await jest.advanceTimersByTimeAsync(3999);
+    expect(isDone()).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(isDone()).toBe(true);
+  });
+
+  test('counts a non-ASCII message in UCS-2 parts', async () => {
+    const isDone = settled(handler({ Records: [record({ messageBody: 'é'.repeat(71) })] }));
+    await jest.advanceTimersByTimeAsync(3999);
+    expect(isDone()).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(isDone()).toBe(true);
+  });
+
+  test('does not wait for a skipped number', async () => {
+    process.env.SMS_SKIP_COUNTRIES = 'US';
+    const isDone = settled(handler({ Records: [record({ mobilePhone: '+12125550123' })] }));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(isDone()).toBe(true);
   });
 });

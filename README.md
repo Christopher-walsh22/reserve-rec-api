@@ -462,10 +462,10 @@ Handlers log operational events as `event=<name>` followed by JSON metadata. `li
 
 | Group | Metrics | Emitted by |
 |-------|---------|------------|
-| Bookings | `hold_created`, `hold_failed`, `hold_conflict`, `hold_refused_*`, `booking_completed`, `booking_complete_failed`, `complete_refused_*`, `confirmation_email_unsent`, `cancel_refused_*`, `cancel_failed` | Public API stack (`BookingsPOST`, `BookingsCompletePOST`, `BookingsCancelPOST`) |
+| Bookings | `hold_created`, `hold_failed`, `hold_conflict`, `hold_refused_*`, `booking_completed`, `booking_complete_failed`, `complete_refused_*`, `confirmation_email_unsent`, `cancel_refused_*`, `remove_refused_*, `cancel_failed` | Public API stack (`BookingsPOST`, `BookingsCompletePOST`, `BookingsCancelPOST`) |
 | Signup | `signup_refused`, `account_confirmed`, `account_created` | Public identity stack (`PreSignUp`, `AccountConfirmed`, `PreTokenGeneration`) |
 | Email change | `email_changed`, `email_change_refused`, `email_change_observed`, `email_change_vetoed` | Public identity stack (`PreTokenGeneration`, `CustomMessage`) |
-| Audit | `email_change_requested`, `email_change_request_failed`, `email_change_verified`, `attribute_verified`, `admin_attributes_updated`, `attributes_deleted` | Public identity stack (`CognitoAudit`) |
+| Audit | `email_change_requested`, `attribute_update_failed`, `email_change_verified`, `attribute_verified`, `admin_attributes_updated`, `attributes_deleted` | Public identity stack (`CognitoAudit`) |
 
 Four pages read these metrics, three from `lib/helpers/dashboards.js`: `ReserveRecApi-<env>-overview` (the API as a whole with 4XX less the answers each logged as an event, a table of 4XX from the access log, Lambda errors and duration across every function carrying the environment prefix, the event alarms and the inventory-return DLQ alarm), `-bookings` (the booking routes, each route's 4XX less its refusals, the booking events, inventory), `-accounts` (Cognito's own counters beside the trigger events) and, from reserve-rec-public, `-edge` (the WAF log in us-east-1, as Insights widgets).
 
@@ -473,13 +473,13 @@ Inventory is published every five minutes by `InventoryMetrics` in the booking w
 
 Four gauges are drawn on the accounts page: `estimated_users`, `native_confirmed_users`, `unconfirmed_users` and `bcsc_users`, written hourly by `UserStatusCount` with `PutMetricData`. They are stocks rather than flows, so a metric filter would show zero between readings.
 
-Alarms are configuration, not code. Each stack's SSM config (`publicApiStack` for the bookings metrics, `publicIdentityStack` for the rest) takes an `eventAlarms` object mapping an event name to the count per 5 minutes that trips its alarm; a metric with no entry has no alarm, except those in `DEFAULT_EVENT_ALARMS` (`hold_limits_config_invalid` at 1).
+Alarms are configuration, not code. Each stack's SSM config (`publicApiStack` for the bookings metrics, `publicIdentityStack` for the rest) takes an `eventAlarms` object mapping an event name to the count per 5 minutes that trips its alarm; a metric with no entry has no alarm, except those in `DEFAULT_EVENT_ALARMS` (`hold_limits_config_invalid` at 1). A key naming a renamed event (`RENAMED_EVENTS`, e.g. `email_change_request_failed`, now `attribute_update_failed`) applies to the new name.
 
 ```json
 "eventAlarms": { "<event name>": <count> }
 ```
 
-Each booking handler's catch logs one outcome per request. A refusal is a 4xx returned on purpose: it is thrown with `refused(reason, ...)` from `src/handlers/bookings/refusals.js`, which sets `data: { refusal: '<reason>' }`, and logs `hold_refused_<reason>`, `complete_refused_<reason>` or `cancel_refused_<reason>`; a 5xx or an unexpected error logs `hold_failed`, `booking_complete_failed` or `cancel_failed`. A hold that loses a write race logs `hold_conflict`.
+Each booking handler's catch logs one outcome per request. A refusal is a 4xx returned on purpose: it is thrown with `refused(reason, ...)` from `src/handlers/bookings/refusals.js`, which sets `data: { refusal: '<reason>' }`, and logs `hold_refused_<reason>`, `complete_refused_<reason>`, `cancel_refused_<reason>`, or `remove_refused_<reason>`; a 5xx or an unexpected error logs `hold_failed`, `booking_complete_failed` or `cancel_failed`. A hold that loses a write race logs `hold_conflict`. `genericRefusal(reason)` logs the same event names, does not return the reason, and answers 400 with `GENERIC_FAILURE_MESSAGE`.
 
 To add an event: log it as `event=<name>` with the base layer logger, add the name to `EVENT_GROUPS`, and pass it to `addEventMetrics` where the Lambda is defined. Functions that emit events set `logRetention`, which is what lets the metric filter attach to a log group that may not exist yet.
 
@@ -494,11 +494,12 @@ node src/scripts/tools/cognito/emailBlocklist.js --env dev list
 node src/scripts/tools/cognito/emailBlocklist.js --env dev add address someone@example.com --reason "..."
 node src/scripts/tools/cognito/emailBlocklist.js --env dev add domain example.com --reason "..."
 node src/scripts/tools/cognito/emailBlocklist.js --env dev add pattern '^sample[0-9]{4,}@' --reason "..."
+node src/scripts/tools/cognito/emailBlocklist.js --env dev add phone '+1 250 555 0100' --reason "..."
 node src/scripts/tools/cognito/emailBlocklist.js --env dev remove address someone@example.com
 node src/scripts/tools/cognito/emailBlocklist.js --env dev import list.json --reason "..."
 ```
 
-Entry kinds: `address` (exact, canonical), `domain` (the domain and its subdomains), `pattern` (case-insensitive regular expression against the canonical address). A warm Lambda re-reads the list every five minutes. The list is defence data: it is never committed here, and a failure to read it fails open so an outage never takes signup down.
+Entry kinds: `address` (exact, canonical), `domain` (the domain and its subdomains), `pattern` (case-insensitive regular expression against the canonical address), `phone` (stored as E.164, matched against the sign-up's mobile and secondary numbers; refused as `phone_blocklist`). A warm Lambda re-reads the list every five minutes. The list is defence data: it is never committed here, and a failure to read it fails open so an outage never takes signup down.
 
 ## 🏗️ CDKProject Architecture
 

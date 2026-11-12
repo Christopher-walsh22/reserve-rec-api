@@ -544,15 +544,31 @@ async function putItem(obj, tableName = REFERENCE_DATA_TABLE_NAME) {
   await getDynamoDBClient().send(new PutItemCommand(putObj));
 }
 
+/**
+ * SET each attribute of `obj` other than pk and sk on an existing item.
+ * Attributes it does not name are left as stored.
+ */
 async function updateItem(obj, tableName = REFERENCE_DATA_TABLE_NAME) {
-  let putObj = {
+  const { pk, sk, ...fields } = obj;
+  if (!Object.keys(fields).length) throw new Error('updateItem needs at least one attribute besides pk and sk');
+  const names = {};
+  const values = {};
+  const sets = Object.keys(fields).map((key, i) => {
+    names[`#f${i}`] = key;
+    values[`:f${i}`] = fields[key];
+    return `#f${i} = :f${i}`;
+  });
+  const updateObj = {
     TableName: tableName,
-    Item: marshall(obj),
+    Key: marshall({ pk, sk }),
+    UpdateExpression: `SET ${sets.join(', ')}`,
     ConditionExpression: 'attribute_exists(pk) AND attribute_exists(sk)',
+    ExpressionAttributeNames: names,
+    ExpressionAttributeValues: marshall(values),
   };
 
-  logger.debug(`Updating item:`, putObj);
-  await getDynamoDBClient().send(new PutItemCommand(putObj));
+  logger.debug(`Updating item:`, updateObj);
+  await getDynamoDBClient().send(new UpdateItemCommand(updateObj));
 }
 
 /**
@@ -570,15 +586,31 @@ async function parallelizedBatchGetData(groups, tableName = REFERENCE_DATA_TABLE
 }
 
 /**
- * Retrieves a batch of items from a DynamoDB table.
+ * Retrieves a batch of items from a DynamoDB table. Keys DynamoDB leaves
+ * unprocessed are requested again with backoff; any still left after the
+ * last attempt are attached as `unprocessedKeys`.
  *
  * @param {Array} keys - An array of keys to retrieve from the table.
  * @param {string} tableName - The name of the DynamoDB table.
  * @returns {Object} An array of items retrieved from the table.
  */
 async function batchGetData(keys, tableName = REFERENCE_DATA_TABLE_NAME) {
-  const res = await batchGetDataPromise('batch', keys, tableName);
-  return res?.data;
+  let data = [];
+  let pending = keys;
+  for (let attempt = 0; ; attempt++) {
+    const res = await batchGetDataPromise('batch', pending, tableName);
+    data = data.concat(res?.data || []);
+    const left = res?.data?.unprocessedKeys;
+    if (!left?.length) {
+      return data;
+    }
+    if (attempt === UNPROCESSED_RETRY_ATTEMPTS) {
+      data['unprocessedKeys'] = left;
+      return data;
+    }
+    pending = left.map((key) => unmarshall(key));
+    await new Promise(resolve => setTimeout(resolve, UNPROCESSED_BASE_DELAY_MS * 2 ** attempt));
+  }
 }
 
 function batchGetDataPromise(groupName, keys, tableName = REFERENCE_DATA_TABLE_NAME) {
@@ -611,6 +643,9 @@ function batchGetDataPromise(groupName, keys, tableName = REFERENCE_DATA_TABLE_N
 }
 
 
+const UNPROCESSED_RETRY_ATTEMPTS = 3;
+const UNPROCESSED_BASE_DELAY_MS = 50;
+
 async function batchWriteData(dataToInsert, chunkSize, tableName = REFERENCE_DATA_TABLE_NAME) {
   logger.debug(JSON.stringify(dataToInsert));
 
@@ -629,17 +664,23 @@ async function batchWriteData(dataToInsert, chunkSize, tableName = REFERENCE_DAT
 
     logger.debug(JSON.stringify(writeRequests));
 
-    const params = {
-      RequestItems: {
-        [tableName]: writeRequests
-      }
-    };
-
     try {
-      logger.info(JSON.stringify(params));
-      const command = new BatchWriteItemCommand(params);
-      const data = await getDynamoDBClient().send(command);
-      logger.info(`BatchWriteItem response for chunk ${index}: ${data}`);
+      let pending = writeRequests;
+      for (let attempt = 0; ; attempt++) {
+        const params = { RequestItems: { [tableName]: pending } };
+        logger.info(JSON.stringify(params));
+        const data = await getDynamoDBClient().send(new BatchWriteItemCommand(params));
+        logger.info(`BatchWriteItem response for chunk ${index}: ${data}`);
+        pending = data?.UnprocessedItems?.[tableName] || [];
+        if (pending.length === 0) {
+          break;
+        }
+        if (attempt === UNPROCESSED_RETRY_ATTEMPTS) {
+          throw new Error(`${pending.length} unprocessed items`);
+        }
+        // Resend only what DynamoDB throttled, with exponential backoff.
+        await new Promise(resolve => setTimeout(resolve, UNPROCESSED_BASE_DELAY_MS * 2 ** attempt));
+      }
     } catch (err) {
       console.log('err:', err);
       throw new Error(`Error batch writing items in chunk ${index}: ${err}`);

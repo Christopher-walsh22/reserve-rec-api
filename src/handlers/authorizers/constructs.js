@@ -4,11 +4,14 @@
 
 const { NodejsFunction } = require("aws-cdk-lib/aws-lambda-nodejs");
 const apigw = require('aws-cdk-lib/aws-apigateway');
-const { Duration } = require('aws-cdk-lib');
+const iam = require('aws-cdk-lib/aws-iam');
+const dynamodb = require('aws-cdk-lib/aws-dynamodb');
+const { Duration, RemovalPolicy, Stack } = require('aws-cdk-lib');
 const { Code, Runtime } = require('aws-cdk-lib/aws-lambda');
 const { buildDist } = require('../../scripts/tools/bundling/yarnBundler');
 const { Construct } = require('constructs');
 const path = require('path');
+const { EVENT_LOG_RETENTION, addEventMetrics, eventMetricNamespace } = require('../../../lib/helpers/event-metrics');
 
 class AdminAuthorizerConstruct extends Construct {
   constructor(scope, id, props) {
@@ -21,7 +24,7 @@ class AdminAuthorizerConstruct extends Construct {
     this.adminAuthorizerFunction = new NodejsFunction(this, functionId, {
       code: Code.fromAsset(authFunctionEntry, {
         bundling: {
-          image: Runtime.NODEJS_20_X.bundlingImage,
+          image: Runtime.NODEJS_22_X.bundlingImage,
           command: [],
           local: {
             tryBundle(outputDir) {
@@ -31,7 +34,7 @@ class AdminAuthorizerConstruct extends Construct {
         }
       }),
       handler: 'admin.handler',
-      runtime: Runtime.NODEJS_20_X,
+      runtime: Runtime.NODEJS_22_X,
       environment: props?.environment,
       functionName: `${scope.getAppName()}-${scope.getDeploymentName()}-${constructId}`.slice(0, 64),
       description: props?.description || `Admin Authorizer function for ${scope.getAppName()}-${scope.getDeploymentName()} environment`,
@@ -60,13 +63,23 @@ class PublicAuthorizerConstruct extends Construct {
     const constructId = scope.createScopedId(id);
     super(scope, constructId, props);
 
+    // One item per token subject and client network, expired by TTL.
+    this.tokenNetworksTable = new dynamodb.Table(this, scope.createScopedId(id, 'TokenNetworksTable'), {
+      partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'sk', type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      timeToLiveAttribute: 'expiresAt',
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const environment = { ...props?.environment, TOKEN_NETWORKS_TABLE: this.tokenNetworksTable.tableName };
+
     // Create the Authorizer Lambda function
     const functionId = scope.createScopedId(id, 'Function');
     const authFunctionEntry = path.join(__dirname, '');
     this.publicAuthorizerFunction = new NodejsFunction(this, functionId, {
       code: Code.fromAsset(authFunctionEntry, {
         bundling: {
-          image: Runtime.NODEJS_20_X.bundlingImage,
+          image: Runtime.NODEJS_22_X.bundlingImage,
           command: [],
           local: {
             tryBundle(outputDir) {
@@ -76,13 +89,25 @@ class PublicAuthorizerConstruct extends Construct {
         }
       }),
       handler: 'public.handler',
-      runtime: Runtime.NODEJS_20_X,
-      environment: props?.environment,
+      runtime: Runtime.NODEJS_22_X,
+      environment,
       functionName: `${scope.getAppName()}-${scope.getDeploymentName()}-${constructId}`.slice(0, 64),
       description: props?.description || `Public Authorizer function for ${scope.getAppName()}-${scope.getDeploymentName()} environment`,
       timeout: Duration.seconds(10),
       layers: props?.layers,
+      logRetention: EVENT_LOG_RETENTION,
     });
+
+    // Availability reads check the caller's account with AdminGetUser.
+    const userPoolId = props?.environment?.PUBLIC_USER_POOL_ID;
+    this.publicAuthorizerFunction.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['cognito-idp:AdminGetUser'],
+      resources: [userPoolId
+        ? Stack.of(this).formatArn({ service: 'cognito-idp', resource: 'userpool', resourceName: userPoolId })
+        : '*'],
+    }));
+    this.tokenNetworksTable.grantReadWriteData(this.publicAuthorizerFunction);
+    addEventMetrics(this.publicAuthorizerFunction, eventMetricNamespace(scope.getDeploymentName()), ['availability_denied', 'token_network_spread', 'viewer_ip_missing']);
 
     const requestAuthorizerId = scope.createScopedId(id, 'RequestAuthorizer');
     this.publicRequestAuthorizer = new apigw.RequestAuthorizer(this, requestAuthorizerId, {

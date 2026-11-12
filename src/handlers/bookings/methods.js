@@ -13,7 +13,7 @@ const {
 } = require("/opt/dynamodb");
 const { snsPublishCommand, snsPublishSend } = require("/opt/sns");
 const { Exception, logger } = require("/opt/base");
-const { refused } = require("./refusals");
+const { genericRefusal, refused } = require("./refusals");
 const { sendConfirmationEmail, sendCancellationEmail } = require("../../../lib/handlers/emailDispatch/utils");
 const {
   getActivityByActivityId,
@@ -24,7 +24,7 @@ const {
   DEFAULT_PRICE,
   DEFAULT_TRANSACTION_FEE_PERCENT,
   DEFAULT_TAX_PERCENT,
-  BOOKING_STATUS_ENUMS,
+  BOOKING_STATUSES,
 } = require("../../common/data-constants");
 const { PUBLIC_PRODUCTDATE_PROJECTIONS } = require("../productDates/configs");
 const { fetchProductDates } = require("../productDates/methods");
@@ -96,7 +96,7 @@ async function releaseHoldOnRefusal(booking, check, queryTime, userId) {
     check();
   } catch (refusal) {
     try {
-      if (booking && booking.status === 'in progress') {
+      if (booking && booking.status === BOOKING_STATUSES.IN_PROGRESS) {
         const updateRequest = await flagCancelledBooking(
           booking,
           queryTime,
@@ -143,6 +143,28 @@ function requireVerifiedEmail(identity) {
       'Verify your email address before booking. Check your inbox for the verification code, or request a new one from your account settings.',
       403
     );
+  }
+}
+
+const REVIEW_REFUSED_STATES = new Set(['pending', 'rejected']);
+
+/**
+ * Refuses an account whose user record has review.state 'pending' or
+ * 'rejected'. A lookup fault is logged and the request is allowed.
+ *
+ * @param {string} userId - Cognito sub
+ * @throws {Exception} genericRefusal('hold_gate')
+ */
+async function requireReviewClear(userId) {
+  let user;
+  try {
+    user = await getOne('user', userId, TRANSACTIONAL_DATA_TABLE_NAME);
+  } catch (error) {
+    logger.error('Review state lookup failed open', { error: error?.message });
+    return;
+  }
+  if (REVIEW_REFUSED_STATES.has(user?.review?.state)) {
+    throw genericRefusal('hold_gate');
   }
 }
 
@@ -330,7 +352,7 @@ async function findUserBookingsForProductOnDate(userId, productBookingPk, startD
     TableName: TRANSACTIONAL_DATA_TABLE_NAME,
     IndexName: USERID_INDEX_NAME,
     KeyConditionExpression: '#userId = :userId AND begins_with(sk, :startDatePrefix)',
-    FilterExpression: 'pk = :pk AND (#status IN (:inProgress, :confirmed) OR sessionInitTime > :since OR cancellationTime > :since OR sessionExpiry > :now)',
+    FilterExpression: 'pk = :pk AND (#status IN (:inProgress, :confirmed) OR sessionInitTime > :since OR cancellationTime > :since OR removalTime > :since OR sessionExpiry > :now)',
     ExpressionAttributeNames: {
       '#userId': USERID_PROPERTY_NAME,
       '#status': 'status',
@@ -339,8 +361,8 @@ async function findUserBookingsForProductOnDate(userId, productBookingPk, startD
       ':userId': marshall(userId),
       ':startDatePrefix': marshall(`${startDate}::`),
       ':pk': marshall(productBookingPk),
-      ':inProgress': marshall(BOOKING_STATUS_ENUMS[0]),
-      ':confirmed': marshall(BOOKING_STATUS_ENUMS[1]),
+      ':inProgress': marshall(BOOKING_STATUSES.IN_PROGRESS),
+      ':confirmed': marshall(BOOKING_STATUSES.CONFIRMED),
       ':since': marshall(now - historyMs),
       ':now': marshall(now),
     },
@@ -421,8 +443,8 @@ async function findUserActiveBookingsOnDate(userId, startDate) {
     ExpressionAttributeValues: {
       ':userId': marshall(userId),
       ':startDatePrefix': marshall(`${startDate}::`),
-      ':inProgress': marshall(BOOKING_STATUS_ENUMS[0]),
-      ':confirmed': marshall(BOOKING_STATUS_ENUMS[1]),
+      ':inProgress': marshall(BOOKING_STATUSES.IN_PROGRESS),
+      ':confirmed': marshall(BOOKING_STATUSES.CONFIRMED),
     },
   };
   const result = await runQuery(params);
@@ -853,16 +875,18 @@ async function createBooking(props) {
 
     await validateBookingCreateProps(props);
 
+    await requireReviewClear(props.userId);
+
     // === Block duplicate booking for the same user/product/startDate (issue #458) ===
     // One pass per user per product per day. Cancelled and expired bookings don't count.
     const productBookingPk = `booking::${collectionId}::${activityType}::${activityId}::${productId}`;
     const limits = activeHoldLimits();
     const userBookings = await findUserBookingsForProductOnDate(props.userId, productBookingPk, props.startDate, props.queryTime, holdHistoryMs(limits));
-    const duplicate = userBookings.find((booking) => [BOOKING_STATUS_ENUMS[0], BOOKING_STATUS_ENUMS[1]].includes(booking.status));
+    const duplicate = userBookings.find((booking) => [BOOKING_STATUSES.IN_PROGRESS, BOOKING_STATUSES.CONFIRMED].includes(booking.status));
     if (duplicate) {
       throw refused(
         duplicate.status === 'confirmed' ? 'has_booking' : 'has_hold',
-        `You already have ${duplicate.status === 'in progress' ? 'an' : 'a'} ${duplicate.status} booking for this pass on ${props.startDate}. Cancel it before booking again.`,
+        `You already have ${duplicate.status === BOOKING_STATUSES.IN_PROGRESS ? 'an' : 'a'} ${duplicate.status} booking for this pass on ${props.startDate}. Cancel it before booking again.`,
         409,
         { existingBookingId: duplicate.bookingId, status: duplicate.status }
       );
@@ -1103,7 +1127,7 @@ async function initBookingRequestItems(product, productDates, assetRef, props) {
       productDisplayName: product?.displayName,
       facilityDisplayName: sanitizeString(props?.facilityDisplayName, 200),
       geozoneDisplayName: sanitizeString(props?.geozoneDisplayName, 200),
-      status: BOOKING_STATUS_ENUMS[0],
+      status: BOOKING_STATUSES.IN_PROGRESS,
       isPending: 'PENDING', // For expiry sparse GSI1
       timezone: product.timezone,
       asset: assetRef?.primaryKey,
@@ -1436,7 +1460,7 @@ function formatBookingResponsePublic(bookingResponse) {
   }
 }
 
-async function completeBooking(bookingId, sessionId, props, { sub, username } = {}) {
+async function completeBooking(bookingId, sessionId, props, { sub, username, paymentStarted = false } = {}) {
   try {
 
     // === get queryTime ===
@@ -1474,7 +1498,7 @@ async function completeBooking(bookingId, sessionId, props, { sub, username } = 
     let updatedBookingItem = {
       // === Server-controlled fields ===
       bookingCompletionTime: queryTime,
-      status: BOOKING_STATUS_ENUMS[1],
+      status: BOOKING_STATUSES.CONFIRMED,
       // Remove pending state from GSI1
       isPending: { action: 'remove' },
     };
@@ -1494,6 +1518,8 @@ async function completeBooking(bookingId, sessionId, props, { sub, username } = 
       // occupant name, say) deliberately do NOT release: the caller can fix
       // those and complete the same hold.
       await releaseHoldOnRefusal(booking, () => requireVerifiedEmail(ownerIdentity), queryTime, sub);
+      // Once payment has started the charge stands, so the booking must complete.
+      if (!paymentStarted) await requireReviewClear(sub);
       updatedBookingItem.namedOccupant = ownerIdentity
         ? {
           firstName: ownerIdentity.firstName,
@@ -1564,7 +1590,7 @@ async function completeBooking(bookingId, sessionId, props, { sub, username } = 
     bookingUpdateRequest[0].data.ConditionExpression =
       "attribute_exists(isPending) AND #status = :inProgress";
     bookingUpdateRequest[0].data.ExpressionAttributeValues[":inProgress"] =
-      marshall(BOOKING_STATUS_ENUMS[0]);
+      marshall(BOOKING_STATUSES.IN_PROGRESS);
 
     // Merge updated fields with original booking for email params generation
     const completeBookingForEmail = {
@@ -1737,8 +1763,8 @@ function validateBookingCompletion(booking, sessionId, props) {
     const bookingId = booking.bookingId;
 
     // If the booking isn't 'in progress', we shouldn't be trying to complete it - throw error;
-    if (booking.status !== BOOKING_STATUS_ENUMS[0]) {
-      throw refused('state', `Booking is not '${BOOKING_STATUS_ENUMS[0]}' and cannot be completed (BookingID: ${bookingId}, Status: ${booking.status})`);
+    if (booking.status !== BOOKING_STATUSES.IN_PROGRESS) {
+      throw refused('state', `Booking is not '${BOOKING_STATUSES.IN_PROGRESS}' and cannot be completed (BookingID: ${bookingId}, Status: ${booking.status})`);
     }
 
     // If the sessionId doesn't match, throw error
@@ -2651,17 +2677,18 @@ async function getBookingDatesByBookingId(bookingId) {
   }
 }
 
-async function flagCancelledBooking(booking, queryTime, reason, userId, { requireInProgress = false, releasedBy = null } = {}) {
+async function flagCancelledBooking(booking, queryTime, reason, userId, { releasedBy = null } = {}) {
   if (!userId || typeof userId !== "string") {
     // userId is part of the ConditionExpression — without it the comparison
     // would resolve against the literal string "undefined" and silently fail
     // every cancellation. Fail loudly instead.
     throw new Error("flagCancelledBooking requires a userId");
   }
+
   try {
 
-    // The presence of `cancellationTime` is the single race-guard marker for
-    // a cancelled booking. Nothing else in the codebase should set this
+    // The presence of `cancellationTime` or `removalTime` are the race-guards marker for
+    // a cancelled booking or removed booking. Nothing else in the codebase should set this
     // attribute — if you find yourself wanting to, route through this
     // function or update the ConditionExpression below.
     const expressionAttributeNames = {
@@ -2672,30 +2699,27 @@ async function flagCancelledBooking(booking, queryTime, reason, userId, { requir
       "#pk": "pk",
     };
     const expressionAttributeValues = {
-      ":status": { S: BOOKING_STATUS_ENUMS[2] },
+      ":status": { S: BOOKING_STATUSES.CANCELLED },
       ":cancelledAt": { N: queryTime.toString() },
       ":isPending": { S: 'PENDING' },
       ":userId": { S: userId },
     };
     let updateExpression = "SET #status = :status, #cancellationTime = :cancelledAt, #isPending = :isPending";
-
+    
+    
     if (reason) {
       expressionAttributeNames["#cancellationReason"] = "cancellationReason";
       expressionAttributeValues[":cancellationReason"] = { S: String(reason) };
       updateExpression += ", #cancellationReason = :cancellationReason";
     }
-
+    
     if (releasedBy) {
       expressionAttributeNames["#releasedBy"] = "releasedBy";
       expressionAttributeValues[":releasedBy"] = { S: String(releasedBy) };
       updateExpression += ", #releasedBy = :releasedBy";
     }
-
+    
     let conditionExpression = "attribute_exists(#pk) AND #userId = :userId AND attribute_not_exists(#cancellationTime)";
-    if (requireInProgress) {
-      expressionAttributeValues[":inProgress"] = { S: BOOKING_STATUS_ENUMS[0] };
-      conditionExpression += " AND #status = :inProgress";
-    }
 
     const updateItem = {
       TableName: TRANSACTIONAL_DATA_TABLE_NAME,
@@ -2731,6 +2755,79 @@ async function flagCancelledBooking(booking, queryTime, reason, userId, { requir
   }
 }
 
+async function flagRemovedBooking(booking, queryTime, userId, { releasedBy = null } = {}) {
+  if (!userId || typeof userId !== "string") {
+    // userId is part of the ConditionExpression — without it the comparison
+    // would resolve against the literal string "undefined" and silently fail
+    // every removal. Fail loudly instead.
+    throw new Error("flagRemovedBooking requires a userId");
+  }
+
+  try {
+    // The presence of `cancellationTime` or `removalTime` are the race-guards marker for
+    // a cancelled booking or removed booking. Nothing else in the codebase should set this
+    // attribute — if you find yourself wanting to, route through this
+    // function or update the ConditionExpression below.
+    const expressionAttributeNames = {
+      "#status": "status",
+      "#removalTime": "removalTime",
+      "#isPending": "isPending",
+      "#userId": "userId",
+      "#pk": "pk",
+    };
+    const expressionAttributeValues = {
+      ":status": { S: 'TIMED_OUT' }, // TODO: change to "expired" eventually?
+      ":inProgress": { S: BOOKING_STATUSES.IN_PROGRESS }, // make sure it's an in progress booking
+      ":removedAt": { N: queryTime.toString() },
+      ":isPending": { S: 'PENDING' },
+      ":userId": { S: userId },
+    };
+    let updateExpression = "SET #status = :status, #removalTime = :removedAt, #isPending = :isPending";
+
+    if (releasedBy) {
+      expressionAttributeNames["#releasedBy"] = "releasedBy";
+      expressionAttributeValues[":releasedBy"] = { S: String(releasedBy) };
+      updateExpression += ", #releasedBy = :releasedBy";
+    }
+
+    // Ensure that the booking is "in progress" (:inProgress) in order to remove
+    let conditionExpression = 
+      "attribute_exists(#pk) AND #userId = :userId AND attribute_not_exists(#removalTime) AND #status = :inProgress";
+
+    const updateItem = {
+      TableName: TRANSACTIONAL_DATA_TABLE_NAME,
+      Key: {
+        pk: { S: booking.pk },
+        sk: { S: booking.sk },
+      },
+      UpdateExpression: updateExpression,
+      // Race guard combining three invariants:
+      //   - attribute_exists(#pk): the booking row must still exist (a
+      //     concurrent delete shouldn't upsert a phantom removed tombstone).
+      //   - #userId = :userId: ownership must hold atomically with the write,
+      //     not just at the earlier read-time pre-check.
+      //   - attribute_not_exists(#removalTime): only the first racing
+      //     remove wins; the loser gets ConditionalCheckFailed and we return
+      //     400 "already cancelled" (removed) instead of sending a second email.
+      ConditionExpression: conditionExpression,
+      ExpressionAttributeNames: expressionAttributeNames,
+      ExpressionAttributeValues: expressionAttributeValues,
+    };
+
+    // return update formatted for batchTransactData
+    return [
+      {
+        data: updateItem,
+        action: 'Update'
+      }
+    ];
+
+  } catch (error) {
+    logger.error(`Error flagging removed booking ${booking.bookingId}.`);
+    throw error;
+  }
+}
+
 /**
  * Send booking confirmation email to SQS queue. Looks up the recipient by
  * the user's immutable Cognito `sub` (not username or session email) so the
@@ -2746,7 +2843,7 @@ async function sendBookingConfirmationEmail(emailParams, sub, identity = null) {
   try {
     if (!emailParams?.booking) {
       logger.warn('Cannot send confirmation email - missing email params', { sub });
-      return null;
+      return null
     }
 
     if (!sub) {
@@ -3027,41 +3124,42 @@ function cartRemovalRefusal(status) {
 module.exports = {
   allBookingsSortAndPaginate,
   buildActivityFilters,
+  buildBookingHoldMarkerKey,
+  buildBookingHoldMarkerRequest,
   calculateBookingFees,
   calculateDateRange,
   cancelBooking,
   cartRemovalRefusal,
   completeBooking,
+  countCheckedInBookingsByDate,
   createBooking,
+  deleteBookingHoldMarker,
   fetchAllActivities,
   fetchBookingsWithPagination,
-  findUserBookingsForProductOnDate,
-  buildBookingHoldMarkerKey,
-  buildBookingHoldMarkerRequest,
-  deleteBookingHoldMarker,
-  findUserActiveBookingsOnDate,
   findBookingConflict,
+  findUserBookingsForProductOnDate,
+  findUserActiveBookingsOnDate,
   flagCancelledBooking,
+  flagRemovedBooking,
   formatBookingResponsePublic,
   generateEmailParams,
-  countCheckedInBookingsByDate,
   getBookingsByActivityDetails,
   getBookingByBookingId,
   getBookingsByUserId,
   getBookingDatesByBookingId,
   getExpiredBookings,
+  getGeoZoneForBooking,
   initInventoryPoolCheckRequest,
   refundPublishCommand,
-  sanitizeString,
   releaseHoldOnRefusal,
+  requireReviewClear,
   requireVerifiedEmail,
   resolveAuthenticatedOccupantIdentity,
+  sanitizeString,
   sendBookingConfirmationEmail,
   sendBookingCancellationEmail,
   validateAdminRequirements,
   validateBookingRequest,
   validateDateRange,
   validateCollectionAccess,
-  getGeoZoneForBooking
-
 };

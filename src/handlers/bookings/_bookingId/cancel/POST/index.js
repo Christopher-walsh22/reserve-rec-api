@@ -18,6 +18,7 @@ const {
   deleteBookingHoldMarker
 } = require("../../../methods");
 const { refused } = require("../../../refusals");
+const { BOOKING_STATUSES } = require("../../../../../common/data-constants");
 
 exports.handler = async (event, context) => {
   logger.info("Bookings Cancel POST:", requestIdentity(event));
@@ -67,7 +68,7 @@ exports.handler = async (event, context) => {
       throw refused("owner", `User ${userId} does not own booking ${bookingId}`, 403);
     }
 
-    if (booking.status === "in progress") {
+    if (booking.status === BOOKING_STATUSES.IN_PROGRESS) {
       throw refused("state", `Booking ${bookingId} is in progress`, 409);
     }
 
@@ -109,7 +110,7 @@ exports.handler = async (event, context) => {
     // No refund pipeline yet — flip the booking to cancelled + set isPending so
     // the expired-booking scraper returns inventory on its next run. When
     // refunds land, this is where the cancellation event will be published.
-    const updateRequest = await flagCancelledBooking(booking, queryTime, reason, userId, { requireInProgress: false });
+    const updateRequest = await flagCancelledBooking(booking, queryTime, reason, userId);
 
     // batchTransactData returns boolean true on success — we don't surface any
     // identifier from it. Just await for the side effect.
@@ -117,7 +118,7 @@ exports.handler = async (event, context) => {
       await batchTransactData(updateRequest);
     } catch (writeError) {
       if (!isConditionFailure(writeError)) throw writeError;
-      return refused("state", "Could not cancel booking", 409, { writeError });
+      throw refused("state", "Could not cancel booking", 409, { writeError });
     }
 
     logger.info(`Booking ${bookingId} cancelled.`);
